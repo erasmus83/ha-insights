@@ -34,6 +34,7 @@
         "data": {
           "llm_mode": "LLM-Modus",
           "lookback_days": "Recorder-Verlaufstiefe (Tage)",
+          "history_source": "Verlaufsquelle für das Nachladen beim Start",
           "notify_on_insight": "Bei Insight mit hoher Konfidenz benachrichtigen",
           "notify_threshold": "Konfidenz-Schwelle für Benachrichtigung (0.0 - 1.0)",
           "digest_enabled": "Tägliche Zusammenfassung als Benachrichtigung senden",
@@ -48,6 +49,7 @@
         "data_description": {
           "llm_mode": "Aus: nur Mustererkennung. Lokal: Daten bleiben im Netzwerk. Cloud: pseudonymisierte Daten werden außerhalb des Netzes gesendet.",
           "lookback_days": "Wie viele Tage HA-Recorder-Verlauf beim Start nachgeladen werden, damit Detektoren sofort Daten haben. 0 deaktiviert Backfill. Bereich 0-30; Standard 14 deckt Schedule- und Saisonalitäts-Detektoren ab.",
+          "history_source": "Recorder: liest den HA-Recorder (ohne Kontext, begrenzt durch seine Löscheinstellungen). Scribe: liest einen Scribe-Speicher (TimescaleDB), inklusive Auslöser jeder Änderung, wenn Scribe 4.7+ den Zustandskontext aufzeichnet; Entitäten, die Scribe nicht aufzeichnet, kommen weiter aus dem Recorder, und ist Scribe nicht lesbar, wird der Recorder verwendet.",
           "notify_on_insight": "Sendet eine persistent_notification, sobald ein neues Insight oberhalb der unten festgelegten Konfidenz-Schwelle eintrifft.",
           "notify_threshold": "Minimale Konfidenz (0.0-1.0), ab der ein Insight sofort benachrichtigt. Standard 0.8 bedeutet, dass nur sehr sichere Vorschläge benachrichtigen; senke den Wert für mehr Hinweise.",
           "digest_enabled": "Sendet einmal pro Tag eine persistent_notification mit einer Zusammenfassung neuer und noch offener Insights. Wird unterdrückt, wenn nichts zu melden ist.",

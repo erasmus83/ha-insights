@@ -86,6 +86,8 @@ class StateEvent:
     # that compare today_count (live) vs baseline_count (often
     # backfilled) need to be aware of the asymmetry or they
     # inflate ratios systematically.
+    # "scribe" (observers/scribe_backfill.py) is backfilled too, but from
+    # a store that keeps every state_changed, so it counts like "live".
     source: str = "live"
 
 

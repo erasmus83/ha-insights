@@ -29,7 +29,7 @@ After install + setup, the integration subscribes to **two** HA event-bus events
 1. **`state_changed`** — every state transition for entities in your selected Areas. Default-blocked domains (`camera`, `person`, `device_tracker`, `lock`) are filtered before they ever enter the buffer.
 2. **`entity_registry_updated`** — so a HA-side rename atomically migrates the buffer entries and pseudonym map. Avoids breaking detector history when you rename `light.kitchen` to `light.galley`.
 
-Each accepted state change is appended to an in-memory rolling buffer (default 14-day window, matching the configured `lookback_days`). On first install, HA's recorder is queried to backfill historical events into the buffer (configurable 0-30 days — 0 disables backfill entirely).
+Each accepted state change is appended to an in-memory rolling buffer (default 14-day window, matching the configured `lookback_days`). On first install, HA's recorder is queried to backfill historical events into the buffer (configurable 0-30 days — 0 disables backfill entirely). With **History source: Scribe** (Advanced options), the backfill instead reads a [Scribe](https://github.com/jonathan-gtd/scribe) TimescaleDB store through Scribe's own read-only `scribe.query` service, and the recorder fills whatever Scribe doesn't have. Like the recorder read, this stays on your network: HA Insights holds no database credentials and sends nothing off-network.
 
 ## Where data lives
 
