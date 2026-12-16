@@ -96,6 +96,16 @@ e.g. an OpenAI integration's agents that hadn't been used yet. `unknown`
 is now normal for `ai_task`, `conversation`, `notify`, `stt`, `tts` and
 `wake_word`. `unavailable` is still flagged.
 
+### Fixed — "entity_ids must be provided" error from the recorder-depth probes
+
+The audit rollup and the recorder-status check work out how far back the
+recorder goes by asking for one hour of history at increasing depths.
+They passed `entity_ids=None` to `get_significant_states`, which current
+HA rejects with `ValueError: entity_ids must be provided`. HA's recorder
+logged that at ERROR with a traceback each time, and both probes then
+reported the recorder's depth as unknown. They now pass the current
+entity IDs.
+
 ## [1.25.3] — 2026-12-14
 
 ### Fixed — Detail dialog missing Dismiss / Snooze / Retire and device controls
