@@ -106,6 +106,11 @@ logged that at ERROR with a traceback each time, and both probes then
 reported the recorder's depth as unknown. They now pass the current
 entity IDs.
 
+The panel's detail dialog says "Unavailable for at least N days" for
+these too (re-bundled `static/panel.js` from ha-insights-card, see the
+linked card PR), and floors days like the title, so it no longer says
+11 days under a 10-day title.
+
 ## [1.25.3] — 2026-12-14
 
 ### Fixed — Detail dialog missing Dismiss / Snooze / Retire and device controls
