@@ -85,6 +85,11 @@ _RECORDER_LOOKBACK_DAYS = 14
 # The total scan budget is 30s; up to ~15 batches fit.
 _RECORDER_BATCH_SIZE = 200
 
+# Ceiling on the whole Scribe lookup (all batches). scribe.query has
+# its own per-query timeout; this keeps the detector inside its scan
+# budget if Scribe is slow, at the cost of keeping the recorder floor.
+_SCRIBE_TIMEOUT_S = 15.0
+
 # Confidence tiers by hours-stuck bucket.
 _CONFIDENCE_48_72 = 0.65
 _CONFIDENCE_72_168 = 0.78
@@ -221,6 +226,23 @@ class UnavailableDeviceFixItDetector(Detector):
                 lookback_days=_RECORDER_LOOKBACK_DAYS,
                 now=now,
             )
+
+        # Stage 2b: the recorder never saw these entities working, so
+        # all it gives is a floor. With Scribe as the history source,
+        # ask Scribe when they stopped: it keeps states for as long as
+        # it's configured to, not the recorder's purge window. Take
+        # Scribe's answer only when it goes further back.
+        if lower_bounds:
+            scribe_since = await _scribe_unavailable_since(
+                ctx.hass, sorted(lower_bounds)
+            )
+            for eid, (scribe_ts, scribe_is_floor) in scribe_since.items():
+                recorder_ts = recorder_unavailable_since.get(eid)
+                if recorder_ts is None or scribe_ts >= recorder_ts:
+                    continue
+                recorder_unavailable_since[eid] = scribe_ts
+                if not scribe_is_floor:
+                    lower_bounds.discard(eid)
 
         # Stage 3: compute effective unavailable_since per candidate.
         # min(live, recorder) so we prefer the older timestamp when
@@ -668,6 +690,139 @@ async def _recorder_unavailable_since(
             len(batches),
         )
     return out, lower_bounds
+
+
+async def _scribe_unavailable_since(
+    hass: HomeAssistant,
+    entity_ids: list[str],
+) -> dict[str, tuple[datetime, bool]]:
+    """When each entity went unavailable, according to Scribe.
+
+    Returns ``{entity_id: (since, is_lower_bound)}``. ``since`` is the
+    first row after the entity's last working state. With no working
+    state in Scribe at all, it's the entity's earliest Scribe row and
+    ``is_lower_bound`` is True. Entities Scribe has nothing for, or
+    whose latest Scribe row is a working state, are left out.
+
+    Only used when HA Insights' history source is Scribe. Any failure
+    returns {} and the caller keeps the recorder's answer. The queries
+    run on HA's loop (scribe.query is a service call); detectors run on
+    a worker loop, so this bridges like the recorder lookup above.
+    """
+    if not entity_ids:
+        return {}
+    try:
+        main_loop = hass.loop
+        if asyncio.get_running_loop() is main_loop:
+            rows = await asyncio.wait_for(
+                _scribe_since_rows(hass, entity_ids), _SCRIBE_TIMEOUT_S
+            )
+        else:
+            cf_future = asyncio.run_coroutine_threadsafe(
+                _scribe_since_rows(hass, entity_ids), main_loop
+            )
+            rows = await asyncio.wait_for(
+                asyncio.wrap_future(cf_future), _SCRIBE_TIMEOUT_S
+            )
+    except Exception as err:
+        _LOGGER.warning(
+            "unavailable_device_fixit: Scribe lookup failed (%s); "
+            "keeping the recorder's lower bounds",
+            str(err) or type(err).__name__,
+        )
+        return {}
+    if rows is None:
+        return {}
+    out = scribe_since_from_rows(rows)
+    _LOGGER.info(
+        "unavailable_device_fixit: Scribe dated %d of %d entities the "
+        "recorder only had a lower bound for (%d still lower bounds)",
+        len(out),
+        len(entity_ids),
+        sum(1 for _ts, is_floor in out.values() if is_floor),
+    )
+    return out
+
+
+async def _scribe_since_rows(
+    hass: HomeAssistant, entity_ids: list[str]
+) -> list[dict] | None:
+    """Run the Scribe queries; None when Scribe isn't the history
+    source or isn't available. Runs on HA's loop."""
+    from homeassistant.core import valid_entity_id
+
+    from ..config_flow import HISTORY_SOURCE_SCRIBE, get_history_source
+    from ..const import DOMAIN
+    from ..observers.scribe_backfill import SCRIBE_DOMAIN, _query
+
+    if not any(
+        get_history_source(entry) == HISTORY_SOURCE_SCRIBE
+        for entry in hass.config_entries.async_entries(DOMAIN)
+    ):
+        return None
+    if not hass.services.has_service(SCRIBE_DOMAIN, "query"):
+        return None
+    # Entity IDs are written into the SQL (scribe.query takes no
+    # parameters), so only well-formed ones.
+    ids = [eid for eid in entity_ids if valid_entity_id(eid)]
+    rows: list[dict] = []
+    for i in range(0, len(ids), _RECORDER_BATCH_SIZE):
+        rows.extend(await _query(hass, _scribe_since_sql(ids[i : i + _RECORDER_BATCH_SIZE])))
+    return rows
+
+
+def _scribe_since_sql(entity_ids: list[str]) -> str:
+    """Per Scribe entity row: its last working state and the first row
+    after it (the first row at all when it never worked). Both are
+    index lookups on (metadata_id, time). Scribe keeps numeric states
+    in ``value`` with ``state`` NULL, so NULL counts as working."""
+    ids = ", ".join(f"'{eid}'" for eid in entity_ids)
+    dead = ", ".join(f"'{st}'" for st in sorted(_DIAGNOSTIC_STATES))
+    return (
+        "SELECT e.entity_id, g.time AS last_good, "
+        "(SELECT x.time FROM states_raw x WHERE x.metadata_id = e.id "
+        "AND (g.time IS NULL OR x.time > g.time) "
+        "ORDER BY x.time LIMIT 1) AS since "
+        "FROM entities e LEFT JOIN LATERAL ("
+        "SELECT s.time FROM states_raw s WHERE s.metadata_id = e.id "
+        f"AND COALESCE(s.state, '') NOT IN ({dead}) "
+        "ORDER BY s.time DESC LIMIT 1"
+        ") g ON true "
+        f"WHERE e.entity_id IN ({ids})"
+    )
+
+
+def scribe_since_from_rows(rows: list[dict]) -> dict[str, tuple[datetime, bool]]:
+    """Pure part of ``_scribe_unavailable_since``, for tests. An entity
+    can have more than one Scribe entities row; the one that worked
+    most recently decides."""
+    from ..observers.scribe_backfill import _as_datetime
+
+    pairs: dict[str, list[tuple[datetime | None, datetime | None]]] = {}
+    for row in rows:
+        eid = row.get("entity_id")
+        if not isinstance(eid, str):
+            continue
+        last_good = row.get("last_good")
+        since = row.get("since")
+        pairs.setdefault(eid, []).append(
+            (
+                _as_datetime(last_good) if last_good is not None else None,
+                _as_datetime(since) if since is not None else None,
+            )
+        )
+    out: dict[str, tuple[datetime, bool]] = {}
+    for eid, entity_pairs in pairs.items():
+        worked = [p for p in entity_pairs if p[0] is not None]
+        if worked:
+            _last_good, since = max(worked, key=lambda p: p[0])
+            if since is not None:  # None: Scribe's latest row is a working state
+                out[eid] = (since, False)
+            continue
+        firsts = [since for _lg, since in entity_pairs if since is not None]
+        if firsts:
+            out[eid] = (min(firsts), True)
+    return out
 
 
 def _row_state_value(row) -> str | None:

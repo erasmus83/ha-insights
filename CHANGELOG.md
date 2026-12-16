@@ -26,6 +26,10 @@ instead, through Scribe's read-only `scribe.query` service.
   recording). A recorder change is dropped only when Scribe holds the same
   change. If Scribe can't be read, the whole backfill falls back to the
   recorder.
+- The unavailable-device detector asks Scribe when a device stopped
+  working whenever the recorder only ever saw it unavailable, so a
+  device dead for months says how many months instead of "at least"
+  the recorder's purge window. Only those entities are looked up.
 - Default stays **Recorder**; nothing changes unless the option is set.
 
 ### Fixed — Unavailable devices dead for months all said "14 days"

@@ -513,3 +513,213 @@ async def test_recorder_floor_is_earliest_row_not_window_start(monkeypatch) -> N
     assert since["sensor.purged"] == earliest
     assert since["sensor.came_back"] == now - timedelta(days=4)
     assert lower_bounds == {"sensor.purged"}
+
+
+# ---------- Scribe dates what the recorder could only floor ----------
+
+
+def _scribe_fake(result):
+    async def _fake_scribe(_hass, eids):
+        _fake_scribe.called_with = list(eids)
+        return result
+
+    _fake_scribe.called_with = None
+    return _fake_scribe
+
+
+def _floor_scan_setup(monkeypatch, scribe_result, floor_days=5):
+    from custom_components.ha_insights.detectors import (
+        unavailable_device_fixit as mod,
+    )
+
+    floor = datetime.now(tz=UTC) - timedelta(days=floor_days, minutes=5)
+
+    async def _fake_recorder(_hass, eids, *, lookback_days, now):
+        return {"sensor.long_dead": floor}, {"sensor.long_dead"}
+
+    fake_scribe = _scribe_fake(scribe_result)
+    monkeypatch.setattr(mod, "_recorder_unavailable_since", _fake_recorder)
+    monkeypatch.setattr(mod, "_scribe_unavailable_since", fake_scribe)
+    states = [_state("sensor.long_dead", "unavailable", hours_ago=1, friendly="Long Dead")]
+    return states, fake_scribe
+
+
+@pytest.mark.asyncio
+async def test_scribe_gives_the_real_duration(monkeypatch) -> None:
+    went_dead = datetime.now(tz=UTC) - timedelta(days=60, minutes=5)
+    states, fake_scribe = _floor_scan_setup(
+        monkeypatch, {"sensor.long_dead": (went_dead, False)}
+    )
+    insights = await UnavailableDeviceFixItDetector().scan(_ctx(states))
+
+    assert fake_scribe.called_with == ["sensor.long_dead"]
+    assert insights[0].title == "`Long Dead` unavailable for 60 days — diagnose connection"
+    assert insights[0].payload["duration_is_lower_bound"] is False
+    assert insights[0].confidence == pytest.approx(0.95)
+
+
+@pytest.mark.asyncio
+async def test_scribe_floor_goes_further_back_but_stays_a_floor(monkeypatch) -> None:
+    first_row = datetime.now(tz=UTC) - timedelta(days=40, minutes=5)
+    states, _ = _floor_scan_setup(monkeypatch, {"sensor.long_dead": (first_row, True)})
+    insights = await UnavailableDeviceFixItDetector().scan(_ctx(states))
+
+    assert insights[0].title == "`Long Dead` unavailable for at least 40 days — diagnose connection"
+    assert insights[0].payload["duration_is_lower_bound"] is True
+
+
+@pytest.mark.asyncio
+async def test_scribe_later_than_recorder_floor_keeps_recorder(monkeypatch) -> None:
+    """Scribe started recording after the recorder's floor: the recorder
+    already goes further back, so its floor stands."""
+    later = datetime.now(tz=UTC) - timedelta(days=3)
+    states, _ = _floor_scan_setup(monkeypatch, {"sensor.long_dead": (later, False)})
+    insights = await UnavailableDeviceFixItDetector().scan(_ctx(states))
+
+    assert insights[0].title == "`Long Dead` unavailable for at least 5 days — diagnose connection"
+
+
+@pytest.mark.asyncio
+async def test_scribe_not_asked_when_recorder_has_exact_answers(monkeypatch) -> None:
+    from custom_components.ha_insights.detectors import (
+        unavailable_device_fixit as mod,
+    )
+
+    since = datetime.now(tz=UTC) - timedelta(days=4)
+
+    async def _fake_recorder(_hass, eids, *, lookback_days, now):
+        return {"sensor.x": since}, set()
+
+    fake_scribe = _scribe_fake({})
+    monkeypatch.setattr(mod, "_recorder_unavailable_since", _fake_recorder)
+    monkeypatch.setattr(mod, "_scribe_unavailable_since", fake_scribe)
+    await UnavailableDeviceFixItDetector().scan(
+        _ctx([_state("sensor.x", "unavailable", hours_ago=1)])
+    )
+    assert fake_scribe.called_with is None
+
+
+def test_scribe_rows_to_since() -> None:
+    from custom_components.ha_insights.detectors.unavailable_device_fixit import (
+        scribe_since_from_rows,
+    )
+
+    rows = [
+        # worked until 1 Oct, unavailable from 1 Oct 10:00
+        {"entity_id": "sensor.a", "last_good": "2026-10-01T09:00:00+00:00",
+         "since": "2026-10-01T10:00:00+00:00"},
+        # never worked in Scribe: earliest row is a floor
+        {"entity_id": "sensor.b", "last_good": None, "since": "2026-11-20T00:00:00+00:00"},
+        # Scribe's latest row is a working state: no answer
+        {"entity_id": "sensor.c", "last_good": "2026-12-16T09:00:00+00:00", "since": None},
+        # Scribe has no rows at all for it
+        {"entity_id": "sensor.d", "last_good": None, "since": None},
+        # two Scribe entity rows: the one that worked last decides
+        {"entity_id": "sensor.e", "last_good": "2026-09-01T00:00:00+00:00",
+         "since": "2026-09-02T00:00:00+00:00"},
+        {"entity_id": "sensor.e", "last_good": "2026-11-01T00:00:00+00:00",
+         "since": "2026-11-05T00:00:00+00:00"},
+    ]
+    out = scribe_since_from_rows(rows)
+
+    assert out == {
+        "sensor.a": (datetime(2026, 10, 1, 10, tzinfo=UTC), False),
+        "sensor.b": (datetime(2026, 11, 20, tzinfo=UTC), True),
+        "sensor.e": (datetime(2026, 11, 5, tzinfo=UTC), False),
+    }
+
+
+class _FakeEntry:
+    def __init__(self, source: str) -> None:
+        self.options = {"history_source": source}
+        self.data: dict[str, Any] = {}
+
+
+class _FakeConfigEntries:
+    def __init__(self, entries) -> None:
+        self._entries = entries
+
+    def async_entries(self, _domain):
+        return self._entries
+
+
+class _FakeServices:
+    def __init__(self, has_query: bool) -> None:
+        self._has_query = has_query
+        self.calls: list[str] = []
+
+    def has_service(self, domain, service):
+        return self._has_query and (domain, service) == ("scribe", "query")
+
+    async def async_call(self, domain, service, data, blocking, return_response):
+        self.calls.append(data["sql"])
+        return {"result": [
+            {"entity_id": "sensor.long_dead", "last_good": None,
+             "since": "2026-09-01T00:00:00+00:00"},
+        ]}
+
+
+def _scribe_hass(source: str, has_query: bool = True):
+    import asyncio
+
+    hass = _FakeHass([])
+    hass.loop = asyncio.get_running_loop()
+    hass.config_entries = _FakeConfigEntries([_FakeEntry(source)])
+    hass.services = _FakeServices(has_query)
+    return hass
+
+
+@pytest.mark.asyncio
+async def test_scribe_lookup_reads_scribe_when_it_is_the_history_source() -> None:
+    from custom_components.ha_insights.detectors.unavailable_device_fixit import (
+        _scribe_unavailable_since,
+    )
+
+    hass = _scribe_hass("scribe")
+    out = await _scribe_unavailable_since(hass, ["sensor.long_dead", "bad id; DROP"])
+
+    assert out == {"sensor.long_dead": (datetime(2026, 9, 1, tzinfo=UTC), True)}
+    assert len(hass.services.calls) == 1
+    assert "'sensor.long_dead'" in hass.services.calls[0]
+    assert "DROP" not in hass.services.calls[0]
+
+
+@pytest.mark.asyncio
+async def test_scribe_lookup_skipped_with_recorder_history_source() -> None:
+    from custom_components.ha_insights.detectors.unavailable_device_fixit import (
+        _scribe_unavailable_since,
+    )
+
+    hass = _scribe_hass("recorder")
+    assert await _scribe_unavailable_since(hass, ["sensor.long_dead"]) == {}
+    assert hass.services.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scribe_lookup_skipped_without_scribe_query_service() -> None:
+    from custom_components.ha_insights.detectors.unavailable_device_fixit import (
+        _scribe_unavailable_since,
+    )
+
+    hass = _scribe_hass("scribe", has_query=False)
+    assert await _scribe_unavailable_since(hass, ["sensor.long_dead"]) == {}
+    assert hass.services.calls == []
+
+
+@pytest.mark.asyncio
+async def test_scribe_lookup_from_a_worker_loop() -> None:
+    """Detectors scan on a worker thread's own loop; the service call
+    must run on HA's loop and come back."""
+    import asyncio
+
+    from custom_components.ha_insights.detectors.unavailable_device_fixit import (
+        _scribe_unavailable_since,
+    )
+
+    hass = _scribe_hass("scribe")
+
+    def _in_worker():
+        return asyncio.run(_scribe_unavailable_since(hass, ["sensor.long_dead"]))
+
+    out = await asyncio.to_thread(_in_worker)
+    assert out == {"sensor.long_dead": (datetime(2026, 9, 1, tzinfo=UTC), True)}
