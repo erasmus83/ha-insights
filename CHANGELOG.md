@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. Format follows 
 
 ## [Unreleased]
 
+### Fixed — Leftover entities told to "check the physical device"
+
+When an integration stops providing an entity (a helper renamed or
+removed from YAML, a device dropped by its integration), HA keeps it in
+the entity registry as an `unavailable` placeholder with `restored: true`.
+The unavailable-device detector treated these like dead hardware: "check
+the physical device — is it powered…". It now titles them "is no longer
+provided by <integration> — delete the leftover entity", with steps to
+delete it, and sets `no_longer_provided` in the payload. HA writes the
+same placeholders while an integration is failing to load, so this only
+applies when the integration (and its config entry, if any) is loaded;
+otherwise the usual diagnosis stands. Same fingerprint, so dismissals
+still hold.
+
 ## [1.25.3] — 2026-12-14
 
 ### Fixed — Detail dialog missing Dismiss / Snooze / Retire and device controls

@@ -282,7 +282,24 @@ class UnavailableDeviceFixItDetector(Detector):
         )
         area_id = _area_for_entity(e_reg, entity_id)
 
-        title = f"`{friendly}` {severity_label} — diagnose connection"
+        # A leftover registry entry (renamed/removed helper, device
+        # dropped by its integration) isn't a connection problem: the
+        # fix is to delete it, not to power-cycle anything.
+        no_longer_provided = _no_longer_provided(ctx.hass, e_reg, state)
+        if no_longer_provided:
+            provider = integration or "its integration"
+            title = (
+                f"`{friendly}` is no longer provided by {provider} "
+                "— delete the leftover entity"
+            )
+            actions = _leftover_actions(provider)
+        else:
+            title = f"`{friendly}` {severity_label} — diagnose connection"
+            actions = _suggested_actions(
+                domain=entity_id.split(".", 1)[0],
+                integration=integration,
+                iot_class=iot_class,
+            )
 
         payload = {
             "kind": "unavailable_device_fixit",
@@ -291,6 +308,7 @@ class UnavailableDeviceFixItDetector(Detector):
             "current_state": state.state,
             "last_changed_iso": last_changed.isoformat(),
             "hours_unavailable": hours_stuck,
+            "no_longer_provided": no_longer_provided,
             "integration": integration,
             "iot_class": iot_class,
             "threshold_hours": _HOURS_THRESHOLD,
@@ -304,11 +322,7 @@ class UnavailableDeviceFixItDetector(Detector):
                 if integration
                 else None
             ),
-            "suggested_actions": _suggested_actions(
-                domain=entity_id.split(".", 1)[0],
-                integration=integration,
-                iot_class=iot_class,
-            ),
+            "suggested_actions": actions,
             "observations": [
                 {
                     "kind": "unavailable_duration",
@@ -364,6 +378,49 @@ def _integration_for_entity(e_reg, entity_id: str) -> str | None:
         return platform if isinstance(platform, str) else None
     except (AttributeError, TypeError):
         return None
+
+
+def _no_longer_provided(hass: HomeAssistant, e_reg, state: State) -> bool:
+    """True when the entity is a leftover: still in the entity registry,
+    but its integration is up and no longer provides it.
+
+    HA writes such entries to the state machine as ``unavailable`` with
+    ``restored: true``, and the entity's settings say "This entity is no
+    longer being provided by the <integration> integration". HA also
+    writes ``restored`` placeholders while an integration is failing to
+    load; those ARE connection problems, so this requires the
+    integration to be loaded (and its config entry, if it has one).
+    """
+    if state.attributes.get("restored") is not True or e_reg is None:
+        return False
+    try:
+        entry = e_reg.async_get(state.entity_id)
+        if entry is None:
+            return False
+        if entry.platform not in hass.config.components:
+            return False
+        if entry.config_entry_id:
+            config_entry = hass.config_entries.async_get_entry(entry.config_entry_id)
+            state_value = getattr(getattr(config_entry, "state", None), "value", None)
+            if state_value != "loaded":
+                return False
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+def _leftover_actions(provider: str) -> list[str]:
+    """Steps for a leftover registry entry (see _no_longer_provided)."""
+    return [
+        f"{provider} no longer provides this entity (it was renamed, "
+        "removed, or its device was dropped), but it's still in the "
+        "entity registry, so HA shows it as unavailable.",
+        "Delete it: Settings → Devices & services → Entities, open it, "
+        f"and delete it. HA says there that it's no longer being provided "
+        f"by the {provider} integration.",
+        f"If you still need it, restore its configuration in {provider} "
+        "and reload.",
+    ]
 
 
 def _area_for_entity(e_reg, entity_id: str) -> str | None:
