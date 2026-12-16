@@ -20,9 +20,12 @@ instead, through Scribe's read-only `scribe.query` service.
 - Restarts are read from Scribe's events (`record_events`), and each
   entity's boot write is flagged `from_bootstrap` as the live listener does.
 - Reads stop where live capture starts, so nothing is counted twice.
-- Entities Scribe doesn't record, and time before an entity's first Scribe
-  row, still come from the recorder. If Scribe can't be read, the whole
-  backfill falls back to the recorder.
+- Whatever Scribe doesn't have still comes from the recorder: entities
+  Scribe doesn't record, time before an entity's first Scribe row, and
+  changes Scribe missed later (an outage, or an entity it stopped
+  recording). A recorder change is dropped only when Scribe holds the same
+  change. If Scribe can't be read, the whole backfill falls back to the
+  recorder.
 - Default stays **Recorder**; nothing changes unless the option is set.
 
 ## [1.25.3] — 2026-12-14

@@ -23,8 +23,11 @@ had never restarted:
 - ``source="scribe"``: detectors only treat ``"recorder"`` specially
   (significance-filtered rows), and Scribe rows are complete, like live.
 
-Entities Scribe has no rows for, and the part of the window before an
-entity's first Scribe row, still come from the recorder. If anything on
+Whatever Scribe doesn't have still comes from the recorder: entities
+Scribe has no rows for, the part of the window before an entity's first
+Scribe row, and changes Scribe missed later (an outage, or an entity
+Scribe stopped recording). A recorder change is dropped only when Scribe
+has the same entity changing at the same moment. If anything on
 the Scribe side fails, nothing from Scribe is kept and the whole window
 comes from the recorder, as if this option were off.
 
@@ -37,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from bisect import bisect_left
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -63,6 +67,11 @@ ENTITY_BATCH = 200
 #: in __init__): rows up to this long after homeassistant_started count
 #: as boot fan-out.
 BOOTSTRAP_TAIL = timedelta(seconds=10)
+
+#: A recorder change within this many seconds of a Scribe row for the same
+#: entity is the same change. Both store the State's own timestamp, so
+#: they agree to the microsecond; the slack only absorbs float rounding.
+SAME_CHANGE_TOLERANCE_S = 1.0
 
 #: When a restart has no homeassistant_stop row (crash, power cut), the
 #: boot window starts this long before homeassistant_start instead.
@@ -135,12 +144,15 @@ async def backfill_from_scribe(
             "recorder_events": summary.get("events_added", 0),
         }
 
-    # Scribe rows are all in hand. Now the recorder, for entities Scribe
-    # doesn't cover and for the stretch before an entity's first Scribe
-    # row. It goes into a scratch buffer first so the overlap can be cut.
-    first_scribe_ts = {
-        eid: events[0].timestamp for eid, events in scribe_events.items() if events
-    }
+    # Scribe rows are all in hand. Now the recorder, for whatever Scribe
+    # doesn't have. It goes into a scratch buffer first so changes Scribe
+    # already holds, and anything live capture already has, can be cut.
+    scribe_times: dict[str, list[float]] = {}
+    for i, (eid, events) in enumerate(scribe_events.items()):
+        if i and i % 50 == 0:
+            await asyncio.sleep(0)
+        if events:
+            scribe_times[eid] = sorted(ev.timestamp.timestamp() for ev in events)
     scratch = StateEventBuffer(max_age=buffer_.max_age)
     recorder_summary = await recorder_backfill(
         hass, scratch, lookback_days=lookback_days, allowed_domains=allowed_domains
@@ -149,13 +161,18 @@ async def backfill_from_scribe(
     added = 0
     skipped = recorder_summary.get("events_skipped", 0)
     recorder_added = 0
+    recorder_in_scribe = 0
     recorder_entities: set[str] = set()
     for i, ev in enumerate(scratch.snapshot()):
         if i and i % 2_000 == 0:
             await asyncio.sleep(0)
-        cutoff = first_scribe_ts.get(ev.entity_id)
-        if cutoff is not None and ev.timestamp >= cutoff:
+        if ev.timestamp >= end:  # live capture has it
             skipped += 1
+            continue
+        times = scribe_times.get(ev.entity_id)
+        if times and _has_time_near(times, ev.timestamp.timestamp()):
+            skipped += 1
+            recorder_in_scribe += 1
             continue
         if buffer_.add(ev):
             added += 1
@@ -175,7 +192,7 @@ async def backfill_from_scribe(
             else:
                 skipped += 1
 
-    entities = recorder_entities | set(first_scribe_ts)
+    entities = recorder_entities | set(scribe_times)
     summary = {
         "events_added": added,
         "entities_seen": len(entities),
@@ -185,18 +202,27 @@ async def backfill_from_scribe(
         "started_at": start.isoformat(),
         "source": "scribe",
         "scribe_events": scribe_added,
-        "scribe_entities": len(first_scribe_ts),
+        "scribe_entities": len(scribe_times),
         "recorder_events": recorder_added,
+        "recorder_in_scribe": recorder_in_scribe,
     }
     _LOGGER.info(
         "HA Insights: backfilled %d events from Scribe (%d entities) and %d "
-        "from the recorder; %d restart(s) marked as boot",
+        "from the recorder (%d more already in Scribe); %d restart(s) marked "
+        "as boot",
         scribe_added,
-        len(first_scribe_ts),
+        len(scribe_times),
         recorder_added,
+        recorder_in_scribe,
         len(boot_windows),
     )
     return summary
+
+
+def _has_time_near(times: list[float], t: float) -> bool:
+    """True when the sorted ``times`` has a value within the tolerance of t."""
+    i = bisect_left(times, t - SAME_CHANGE_TOLERANCE_S)
+    return i < len(times) and times[i] <= t + SAME_CHANGE_TOLERANCE_S
 
 
 # ---------------------------------------------------------------- helpers

@@ -281,6 +281,51 @@ async def test_backfill_uses_scribe_and_recorder_for_the_rest(hass: HomeAssistan
     assert kitchen_on.context_id == "b"
 
 
+async def test_recorder_fills_what_scribe_missed(hass: HomeAssistant) -> None:
+    """After an entity's first Scribe row, the recorder still fills gaps:
+    an outage, or an entity Scribe stopped recording. Changes Scribe has
+    are dropped, and so is anything after live capture started."""
+    now = datetime.now(tz=UTC).replace(microsecond=0)
+    t0 = now - timedelta(days=6)
+    hass.states.async_set("light.kitchen", "on")
+
+    def _row(when: datetime, state: str) -> dict:
+        return {"time": when, "state": state, "value": None, "context_id": None,
+                "context_user_id": None, "context_parent_id": None, "event_type": None}
+
+    # Scribe has day 0 and day 1, nothing on day 2 (outage), day 3 again,
+    # then stops recording the light after day 3.
+    fake = FakeScribe({"light.kitchen": [
+        _row(t0, "on"),
+        _row(t0 + timedelta(days=1), "off"),
+        _row(t0 + timedelta(days=3), "on"),
+    ]})
+    fake.register(hass)
+    recorder = [
+        # Same change as Scribe's day-1 row, timestamps a hair apart
+        # (float rounding): dropped.
+        _rec("light.kitchen", t0 + timedelta(days=1, microseconds=3), "off"),
+        _rec("light.kitchen", t0 + timedelta(days=2), "on"),  # outage: kept
+        _rec("light.kitchen", t0 + timedelta(days=4), "off"),  # after Scribe stopped: kept
+        _rec("light.kitchen", now + timedelta(seconds=5), "on"),  # live has it: dropped
+    ]
+    buf = StateEventBuffer(max_age=timedelta(days=30))
+    with patch.object(scribe_backfill, "recorder_backfill", new=_recorder_events(recorder)):
+        summary = await backfill_from_scribe(hass, buf, lookback_days=14, until=now)
+
+    assert summary["scribe_events"] == 3
+    assert summary["recorder_events"] == 2
+    assert summary["recorder_in_scribe"] == 1
+    got = sorted((e.timestamp, e.source) for e in buf.snapshot())
+    assert got == [
+        (t0, "scribe"),
+        (t0 + timedelta(days=1), "scribe"),
+        (t0 + timedelta(days=2), "recorder"),
+        (t0 + timedelta(days=3), "scribe"),
+        (t0 + timedelta(days=4), "recorder"),
+    ]
+
+
 async def test_backfill_pages_through_results(hass: HomeAssistant) -> None:
     now = datetime.now(tz=UTC).replace(microsecond=0)
     hass.states.async_set("light.a", "on")
