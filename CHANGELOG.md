@@ -26,6 +26,10 @@ instead, through Scribe's read-only `scribe.query` service.
   recording). A recorder change is dropped only when Scribe holds the same
   change. If Scribe can't be read, the whole backfill falls back to the
   recorder.
+- The unavailable-device detector asks Scribe when a device stopped
+  working whenever the recorder only ever saw it unavailable, so a
+  device dead for months says how many months instead of "at least"
+  the recorder's purge window. Only those entities are looked up.
 - Default stays **Recorder**; nothing changes unless the option is set.
 
 ### Fixed — Frequency anomaly baselines for recently recorded entities
@@ -62,6 +66,19 @@ is now judged only over the whole days the buffer holds for it, and
 needs a week of them. The before/after averages in the title now count
 quiet days within that history as zero instead of leaving them out, so
 an entity active every other day no longer shows double its real rate.
+
+### Fixed — Unavailable devices dead for months all said "14 days"
+
+After a restart the unavailable-device detector looks up when each
+entity last worked in the recorder, which only goes back 14 days. An
+entity that was unavailable in every row it found was reported as
+unavailable for exactly the window (14 days, 0.88) however long it had
+really been dead, and even when the recorder only held a day of its
+history. The card now says "unavailable for at least N days", where N
+comes from the earliest row the recorder has for that entity, and the
+payload carries `duration_is_lower_bound: true`. The confidence tier
+is the floor's tier. An entity whose history was purged to under 48
+hours is no longer flagged from the recorder alone.
 
 ## [1.25.3] — 2026-12-14
 
