@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. Format follows 
 
 ## [Unreleased]
 
+### Added — Scribe as a history source for the startup backfill
+
+The event buffer every detector reads is in memory, so each HA restart
+empties it and the recorder backfill refills it: only as far back as the
+recorder's purge settings allow, and with no context, so the manual-habit
+detector can't tell who or what caused a pre-restart change. A new
+Advanced option, **History source**, can now read the backfill from a
+[Scribe](https://github.com/jonathan-gtd/scribe) TimescaleDB store
+instead, through Scribe's read-only `scribe.query` service.
+
+- Rows come back shaped like live capture: every state change (attribute-only
+  updates included), stamped with last_changed, with the previous state,
+  and with context when Scribe 4.7+ records it (`record_state_context: true`).
+- Restarts are read from Scribe's events (`record_events`), and each
+  entity's boot write is flagged `from_bootstrap` as the live listener does.
+- Reads stop where live capture starts, so nothing is counted twice.
+- Whatever Scribe doesn't have still comes from the recorder: entities
+  Scribe doesn't record, time before an entity's first Scribe row, and
+  changes Scribe missed later (an outage, or an entity it stopped
+  recording). A recorder change is dropped only when Scribe holds the same
+  change. If Scribe can't be read, the whole backfill falls back to the
+  recorder.
+- Default stays **Recorder**; nothing changes unless the option is set.
+
 ## [1.25.3] — 2026-12-14
 
 ### Fixed — Detail dialog missing Dismiss / Snooze / Retire and device controls

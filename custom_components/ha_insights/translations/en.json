@@ -134,6 +134,7 @@
         "data": {
           "llm_mode": "LLM mode",
           "lookback_days": "Recorder backfill lookback (days)",
+          "history_source": "History source for the startup backfill",
           "notify_on_insight": "Notify on high-confidence insight",
           "notify_threshold": "Notification confidence threshold (0.0 - 1.0)",
           "notify_mobile_targets": "Mobile notify services",
@@ -165,6 +166,7 @@
         "data_description": {
           "llm_mode": "Off: pattern detection only. Local: data stays on your network. Cloud: pseudonymized data sent off-network.",
           "lookback_days": "How many days of HA recorder history to backfill at startup so detectors have data immediately. 0 disables backfill. Range 0-30; default 14 covers the schedule and seasonality detectors.",
+          "history_source": "Recorder: read HA's recorder (no context, limited by its purge settings). Scribe: read a Scribe (TimescaleDB) store, including who or what caused each change when Scribe 4.7+ records state context; entities Scribe doesn't record still come from the recorder, and if Scribe can't be read the recorder is used.",
           "notify_on_insight": "Fire a persistent_notification the moment a new insight lands above the confidence threshold below.",
           "notify_threshold": "Minimum confidence (0.0-1.0) for an insight to trigger an immediate notification. Default 0.8 means only very confident proposals notify; lower it to be alerted on more.",
           "digest_enabled": "Send one persistent_notification per day with a rollup of new and still-open insights. Auto-suppressed when there is nothing to report.",
