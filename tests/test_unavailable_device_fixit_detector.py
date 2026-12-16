@@ -789,3 +789,138 @@ async def test_recorder_counts_from_the_drop_not_the_last_reading(monkeypatch) -
 
     assert since == {"sensor.steady": dropped}
     assert lower_bounds == set()
+
+
+# ---------- Leftover registry entries ("no longer provided") ---------
+
+
+class _FakeRegEntry:
+    def __init__(self, platform: str, config_entry_id: str | None = None) -> None:
+        self.platform = platform
+        self.config_entry_id = config_entry_id
+        self.area_id = None
+        self.disabled_by = None
+        self.hidden_by = None
+
+
+class _FakeRegistry:
+    def __init__(self, entries: dict[str, _FakeRegEntry]) -> None:
+        self._entries = entries
+
+    def async_get(self, entity_id: str):
+        return self._entries.get(entity_id)
+
+
+class _FakeConfigEntryState:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
+class _FakeConfigEntryLookup:
+    def __init__(self, states: dict[str, str]) -> None:
+        self._states = states
+
+    def async_get_entry(self, entry_id: str):
+        if entry_id not in self._states:
+            return None
+        entry = type("E", (), {})()
+        entry.state = _FakeConfigEntryState(self._states[entry_id])
+        return entry
+
+
+def _leftover_scan_ctx(
+    monkeypatch, state, reg_entry, *, loaded=("input_number",), entry_states=None
+):
+    from custom_components.ha_insights.detectors import (
+        unavailable_device_fixit as mod,
+    )
+
+    monkeypatch.setattr(
+        mod, "_try_entity_registry",
+        lambda _hass: _FakeRegistry({state.entity_id: reg_entry}),
+    )
+    ctx = _ctx([state])
+    ctx.hass.config = type("C", (), {"components": set(loaded)})()
+    ctx.hass.config_entries = _FakeConfigEntryLookup(entry_states or {})
+    return ctx
+
+
+def _restored(eid: str, friendly: str) -> _FakeState:
+    return _FakeState(
+        entity_id=eid,
+        state="unavailable",
+        last_changed=datetime.now(tz=UTC) - timedelta(hours=200),
+        attributes={"restored": True, "friendly_name": friendly},
+    )
+
+
+@pytest.mark.asyncio
+async def test_leftover_helper_says_delete_it(monkeypatch) -> None:
+    """A helper removed from YAML stays in the registry as a restored,
+    unavailable placeholder. That's not a connection problem."""
+    ctx = _leftover_scan_ctx(
+        monkeypatch,
+        _restored("input_number.switch_limit_saved", "Switch Limit (saved)"),
+        _FakeRegEntry("input_number"),
+    )
+    insights = await UnavailableDeviceFixItDetector().scan(ctx)
+
+    assert len(insights) == 1
+    ins = insights[0]
+    assert ins.title == (
+        "`Switch Limit (saved)` is no longer provided by input_number "
+        "— delete the leftover entity"
+    )
+    assert ins.payload["no_longer_provided"] is True
+    actions = ins.payload["suggested_actions"]
+    assert not any("physical device" in a for a in actions)
+    assert any("Delete it" in a for a in actions)
+    # same fingerprint as before, so existing dismissals still hold
+    assert ins.fingerprint == {
+        "kind": "unavailable_device_fixit",
+        "entity_id": "input_number.switch_limit_saved",
+    }
+
+
+@pytest.mark.asyncio
+async def test_leftover_from_loaded_config_entry(monkeypatch) -> None:
+    ctx = _leftover_scan_ctx(
+        monkeypatch,
+        _restored("sensor.old_plug_power", "Old plug power"),
+        _FakeRegEntry("tplink", config_entry_id="ce1"),
+        loaded=("tplink",),
+        entry_states={"ce1": "loaded"},
+    )
+    insights = await UnavailableDeviceFixItDetector().scan(ctx)
+    assert insights[0].payload["no_longer_provided"] is True
+
+
+@pytest.mark.asyncio
+async def test_restored_while_integration_fails_is_still_a_connection_problem(
+    monkeypatch,
+) -> None:
+    """HA writes the same restored placeholders while an integration is
+    failing to set up. That IS a connection problem: keep the usual
+    diagnosis."""
+    for loaded, entry_states in (
+        (("tplink",), {"ce1": "setup_retry"}),  # entry failing to load
+        ((), {"ce1": "loaded"}),                 # integration not loaded
+    ):
+        ctx = _leftover_scan_ctx(
+            monkeypatch,
+            _restored("sensor.plug_power", "Plug power"),
+            _FakeRegEntry("tplink", config_entry_id="ce1"),
+            loaded=loaded,
+            entry_states=entry_states,
+        )
+        insights = await UnavailableDeviceFixItDetector().scan(ctx)
+        assert insights[0].payload["no_longer_provided"] is False
+        assert insights[0].title.endswith("— diagnose connection")
+
+
+@pytest.mark.asyncio
+async def test_plain_unavailable_is_not_a_leftover(monkeypatch) -> None:
+    state = _state("input_number.x", "unavailable", hours_ago=200, friendly="X")
+    ctx = _leftover_scan_ctx(monkeypatch, state, _FakeRegEntry("input_number"))
+    insights = await UnavailableDeviceFixItDetector().scan(ctx)
+    assert insights[0].payload["no_longer_provided"] is False
