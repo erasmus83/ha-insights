@@ -86,6 +86,11 @@ out: a sensor that held one reading for three weeks and then went
 unavailable two days ago said 23 days. It now counts from the first
 unavailable row after that last working state.
 
+The panel's detail dialog says "Unavailable for at least N days" for
+these too (re-bundled `static/panel.js` from ha-insights-card, see the
+linked card PR), and floors days like the title, so it no longer says
+11 days under a 10-day title.
+
 ### Fixed — Never-used AI agents flagged as unavailable devices
 
 Conversation agents, speech-to-text, text-to-speech, AI task, notify and
@@ -105,11 +110,6 @@ HA rejects with `ValueError: entity_ids must be provided`. HA's recorder
 logged that at ERROR with a traceback each time, and both probes then
 reported the recorder's depth as unknown. They now pass the current
 entity IDs.
-
-The panel's detail dialog says "Unavailable for at least N days" for
-these too (re-bundled `static/panel.js` from ha-insights-card, see the
-linked card PR), and floors days like the title, so it no longer says
-11 days under a 10-day title.
 
 ## [1.25.3] — 2026-12-14
 
