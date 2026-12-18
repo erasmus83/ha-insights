@@ -32,6 +32,20 @@ instead, through Scribe's read-only `scribe.query` service.
   the recorder's purge window. Only those entities are looked up.
 - Default stays **Recorder**; nothing changes unless the option is set.
 
+### Fixed — Leftover entities told to "check the physical device"
+
+When an integration stops providing an entity (a helper renamed or
+removed from YAML, a device dropped by its integration), HA keeps it in
+the entity registry as an `unavailable` placeholder with `restored: true`.
+The unavailable-device detector treated these like dead hardware: "check
+the physical device — is it powered…". It now titles them "is no longer
+provided by <integration> — delete the leftover entity", with steps to
+delete it, and sets `no_longer_provided` in the payload. HA writes the
+same placeholders while an integration is failing to load, so this only
+applies when the integration (and its config entry, if any) is loaded;
+otherwise the usual diagnosis stands. Same fingerprint, so dismissals
+still hold.
+
 ## [1.25.5] — 2026-12-17
 
 ### Fixed — Automations saved by the UI editor were invisible to most checks
