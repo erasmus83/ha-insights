@@ -20,9 +20,11 @@ from homeassistant.helpers import entity_registry as er
 
 from . import ws_api
 from .config_flow import (
+    HISTORY_SOURCE_SCRIBE,
     get_allow_user_detectors,
     get_audit_rollup_window_days,
     get_digest_settings,
+    get_history_source,
     get_lookback_days,
     get_mobile_notify_policy,
     get_notify_mobile_targets,
@@ -32,6 +34,7 @@ from .config_flow import (
 from .const import DOMAIN
 from .notifications.digest import schedule_digest
 from .observers.history_backfill import backfill as backfill_history
+from .observers.scribe_backfill import backfill_from_scribe
 from .observers.state_event_buffer import StateEvent, StateEventBuffer
 from .store import InsightStore
 
@@ -280,6 +283,9 @@ async def _setup_entry_body(
                 )
 
     unsub_state = hass.bus.async_listen(EVENT_STATE_CHANGED, _on_state_changed)
+    # From here on the live listener has every change; a Scribe backfill
+    # stops here so the two don't overlap.
+    live_capture_since = datetime.now(tz=UTC)
     unsub_registry = hass.bus.async_listen(
         "entity_registry_updated", _on_entity_registry_updated
     )
@@ -364,6 +370,7 @@ async def _setup_entry_body(
     hass.data[DOMAIN][entry.entry_id] = {
         "store": store,
         "buffer": buffer_,
+        "live_capture_since": live_capture_since,
         "unsub_state": unsub_state,
         "unsub_registry": unsub_registry,
         "unsub_store": unsub_store,
@@ -834,6 +841,32 @@ async def _notify_insight(
         )
 
 
+async def _backfill_from_source(
+    hass: HomeAssistant,
+    entry_id: str,
+    buffer_: StateEventBuffer,
+    lookback_days: int,
+) -> dict:
+    """Backfill from the entry's configured history source.
+
+    Scribe reads up to when live capture started (no overlap with the
+    live listener) and falls back to the recorder on its own if Scribe
+    can't serve the read.
+    """
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is not None and get_history_source(entry) == HISTORY_SOURCE_SCRIBE:
+        entry_data = hass.data.get(DOMAIN, {}).get(entry_id)
+        until = (
+            entry_data.get("live_capture_since")
+            if isinstance(entry_data, dict)
+            else None
+        )
+        return await backfill_from_scribe(
+            hass, buffer_, lookback_days=lookback_days, until=until
+        )
+    return await backfill_history(hass, buffer_, lookback_days=lookback_days)
+
+
 async def _run_initial_backfill(
     hass: HomeAssistant,
     entry_id: str,
@@ -845,8 +878,8 @@ async def _run_initial_backfill(
     if isinstance(entry_data, dict):
         entry_data["backfill_running"] = True
     try:
-        summary = await backfill_history(
-            hass, buffer_, lookback_days=lookback_days
+        summary = await _backfill_from_source(
+            hass, entry_id, buffer_, lookback_days
         )
     except Exception:
         _LOGGER.exception("HA Insights backfill failed")
@@ -1078,8 +1111,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             buffer_obj = entry_data["buffer"]
             entry_data["backfill_running"] = True
             try:
-                summary = await backfill_history(
-                    hass, buffer_obj, lookback_days=lookback
+                summary = await _backfill_from_source(
+                    hass, entry_id, buffer_obj, lookback
                 )
             finally:
                 entry_data["backfill_running"] = False

@@ -27,6 +27,9 @@ from .lib.device_compat import device_attr
 CONF_LLM_MODE = "llm_mode"
 CONF_CLOUD_CONSENT = "cloud_consent"
 CONF_LOOKBACK_DAYS = "lookback_days"
+# Where the startup backfill reads history from: the recorder (default) or
+# a Scribe TimescaleDB store, with the recorder filling what Scribe lacks.
+CONF_HISTORY_SOURCE = "history_source"
 # Storage key kept as "llm_block_entities" for backwards compat with existing
 # installs, but as of v1.1 this list is honored by the SCAN PIPELINE TOO —
 # blocked entities never enter a detector's input set. Closes the privacy
@@ -229,6 +232,9 @@ _GOAL_KEY_TO_FIELD: dict[str, str] = {
 }
 DEFAULT_LOOKBACK_DAYS = 14
 LOOKBACK_DAYS_RANGE = (0, 30)  # 0 disables backfill entirely
+HISTORY_SOURCE_RECORDER = "recorder"
+HISTORY_SOURCE_SCRIBE = "scribe"
+DEFAULT_HISTORY_SOURCE = HISTORY_SOURCE_RECORDER
 DEFAULT_NOTIFY_ON_INSIGHT = True
 DEFAULT_NOTIFY_THRESHOLD = 0.8
 DEFAULT_DIGEST_ENABLED = True
@@ -248,6 +254,11 @@ _MODE_LABELS: dict[str, str] = {
     LlmMode.OFF.value: "Off — pattern detection only, no LLM",
     LlmMode.LOCAL.value: "Local LLM — data stays on your network",
     LlmMode.CLOUD.value: "Cloud LLM — pseudonymized data sent off-network",
+}
+
+_HISTORY_SOURCE_LABELS: dict[str, str] = {
+    HISTORY_SOURCE_RECORDER: "Recorder",
+    HISTORY_SOURCE_SCRIBE: "Scribe (TimescaleDB), recorder for the rest",
 }
 
 
@@ -375,6 +386,15 @@ def get_lookback_days(entry: ConfigEntry) -> int:
         return DEFAULT_LOOKBACK_DAYS
     lo, hi = LOOKBACK_DAYS_RANGE
     return max(lo, min(hi, value))
+
+
+def get_history_source(entry: ConfigEntry) -> str:
+    """Resolve the backfill history source (options override data)."""
+    raw = entry.options.get(
+        CONF_HISTORY_SOURCE,
+        entry.data.get(CONF_HISTORY_SOURCE, DEFAULT_HISTORY_SOURCE),
+    )
+    return raw if raw in _HISTORY_SOURCE_LABELS else DEFAULT_HISTORY_SOURCE
 
 
 def get_notify_settings(entry: ConfigEntry) -> tuple[bool, float]:
@@ -1052,6 +1072,7 @@ class HaInsightsOptionsFlow(OptionsFlow):
     def __init__(self) -> None:
         self._mode: LlmMode | None = None
         self._lookback: int = DEFAULT_LOOKBACK_DAYS
+        self._history_source: str = DEFAULT_HISTORY_SOURCE
         self._notify_on: bool = DEFAULT_NOTIFY_ON_INSIGHT
         self._notify_threshold: float = DEFAULT_NOTIFY_THRESHOLD
         self._notify_mobile_targets: str = DEFAULT_NOTIFY_MOBILE_TARGETS
@@ -1614,6 +1635,7 @@ class HaInsightsOptionsFlow(OptionsFlow):
         """Mode + lookback + notification picker."""
         current_mode = get_active_mode(self.config_entry)
         current_lookback = get_lookback_days(self.config_entry)
+        current_history_source = get_history_source(self.config_entry)
         current_notify_on, current_notify_threshold = get_notify_settings(
             self.config_entry
         )
@@ -1670,6 +1692,9 @@ class HaInsightsOptionsFlow(OptionsFlow):
         if user_input is not None:
             self._mode = LlmMode(user_input[CONF_LLM_MODE])
             self._lookback = int(user_input.get(CONF_LOOKBACK_DAYS, current_lookback))
+            self._history_source = str(
+                user_input.get(CONF_HISTORY_SOURCE, current_history_source)
+            )
             self._notify_on = bool(
                 user_input.get(CONF_NOTIFY_ON_INSIGHT, current_notify_on)
             )
@@ -1847,6 +1872,7 @@ class HaInsightsOptionsFlow(OptionsFlow):
                 {
                     CONF_LLM_MODE: self._mode.value,
                     CONF_LOOKBACK_DAYS: self._lookback,
+                    CONF_HISTORY_SOURCE: self._history_source,
                     CONF_NOTIFY_ON_INSIGHT: self._notify_on,
                     CONF_NOTIFY_THRESHOLD: self._notify_threshold,
                     CONF_NOTIFY_MOBILE_TARGETS: self._notify_mobile_targets,
@@ -1911,6 +1937,9 @@ class HaInsightsOptionsFlow(OptionsFlow):
                 vol.Required(
                     CONF_LOOKBACK_DAYS, default=current_lookback
                 ): vol.All(vol.Coerce(int), vol.Range(min=lo, max=hi)),
+                vol.Optional(
+                    CONF_HISTORY_SOURCE, default=current_history_source
+                ): vol.In(_HISTORY_SOURCE_LABELS),
                 # Notification settings are Optional so existing config-flow
                 # callers (and tests written before they were added) continue
                 # to work without specifying them; defaults track current.
